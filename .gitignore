@@ -1,0 +1,7 @@
+venv/
+xiao_captures/
+dataset/
+runs/
+weights/
+*.zip
+*.pt

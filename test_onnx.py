@@ -13,9 +13,9 @@ os.makedirs(RESULT_DIR, exist_ok=True)
 
 def test_image_inference():
     # 1. モデルパスの指定 (.onnx または .pt)
-    model_path = os.path.join(BASE_DIR, r"runs\detect\runs\train\trash_model-2\weights\best.onnx")
+    model_path = os.path.join(BASE_DIR, r"runs\detect\runs\train\trash_model-5\weights\best.onnx")
     if not os.path.exists(model_path):
-        model_path = os.path.join(BASE_DIR, r"runs\detect\runs\train\trash_model-2\weights\best.pt")
+        model_path = os.path.join(BASE_DIR, r"runs\detect\runs\train\trash_model-5\weights\best.pt")
     
     print(f"Loading model from: {model_path}")
     model = YOLO(model_path)

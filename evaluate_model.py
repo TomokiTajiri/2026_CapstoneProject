@@ -1,7 +1,7 @@
 from ultralytics import YOLO
 import os
 
-MODEL_PATH = r"D:\program\2026_CapstoneProject\Python\runs\detect\runs\train\trash_model-6\weights\best.pt"
+MODEL_PATH = r"D:\program\2026_CapstoneProject\Python\runs\detect\runs\train\trash_model-8\weights\best.pt"
 DATA_YAML  = r"D:\program\2026_CapstoneProject\Python\dataset\dataset.yaml"
 
 def main():

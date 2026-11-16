@@ -9,7 +9,8 @@ def main():
     # 2. RTX 3060Ti (GPU) を使ってトレーニングを実行
     print("--- Training Start ---")
     results = model.train(
-        data="./dataset/dataset.yaml",
+        # data="./dataset/dataset.yaml", # train, val が同一データのデータセット
+        data="./dataset_split/dataset.yaml", # train, val が分割されたデータセット
         epochs=100,         # 画像枚数に応じて調整（50〜100）
         imgsz=320,          # HuskyLens 2 (K230) 用に軽量な320x320で学習
         batch=16,

@@ -2,6 +2,7 @@ venv/
 xiao_captures/
 dataset/
 dataset_old/
+dataset_split/
 runs/
 weights/
 *.zip

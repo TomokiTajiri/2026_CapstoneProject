@@ -8,3 +8,4 @@ weights/
 *.zip
 *.pt
 test_onnx/
+.json

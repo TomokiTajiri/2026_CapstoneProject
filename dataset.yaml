@@ -1,8 +1,8 @@
+path: D:/program/2026_CapstoneProject/Python/dataset_split
+train: images/train
+val: images/val
 
-path: ./dataset
-train: images
-val: images
-
+nc: 2
 names:
   0: can
   1: pet_bottle

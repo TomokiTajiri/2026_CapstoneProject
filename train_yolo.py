@@ -9,14 +9,14 @@ def main():
     # 2. RTX 3060Ti (GPU) を使ってトレーニングを実行
     print("--- Training Start ---")
     results = model.train(
-        # data="./dataset/dataset.yaml", # train, val が同一データのデータセット
-        data="./dataset_split/dataset.yaml", # train, val が分割されたデータセット
-        epochs=100,         # 画像枚数に応じて調整（50〜100）
-        imgsz=320,          # HuskyLens 2 (K230) 用に軽量な320x320で学習
+        data="./dataset_split/dataset.yaml",
+        epochs=100,
+        imgsz=320,
         batch=16,
-        device=0,           # NVIDIA GPU指定 (RTX 3060Ti)
+        device=0,
         project="runs/train",
-        name="trash_model"
+        name="trash_model_mount",   # ★変更：上書きしない
+        exist_ok=True              # ★追加：連番を防ぐ
     )
 
     # 3. 実際に出力された best.pt の本当の保存パスを取得

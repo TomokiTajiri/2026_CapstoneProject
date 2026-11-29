@@ -19,7 +19,7 @@ from ultralytics import YOLO
 
 BASE       = Path(__file__).resolve().parent
 DEPLOY_DIR = BASE / "deployment"
-DATA_YAML  = BASE / "dataset_split" / "dataset.yaml"
+DATA_YAML  = BASE / "dataset" / "dataset.yaml"   # dataset_split → dataset
 
 
 def load_meta():

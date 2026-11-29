@@ -1,10 +1,11 @@
 """
 02_train.py
-データ分割 → YOLOv8n 学習 → ONNX エクスポート
+データ分割（未分割時のみ） → YOLOv8n 学習 → ONNX エクスポート
 
 使い方:
-  py 02_train.py               # 分割し直して学習
-  py 02_train.py --skip-split  # 既存の dataset_split をそのまま使って学習
+  py 02_train.py               # 未分割なら自動分割 → 学習（既に分割済みならスキップ）
+  py 02_train.py --skip-split  # 未分割でも自動分割しない（既に分割済みの場合のみ有効）
+  py 02_train.py --no-clip     # ラベルのクリップ処理をスキップ
 """
 
 import argparse
@@ -19,7 +20,7 @@ from ultralytics import YOLO
 BASE        = Path(__file__).resolve().parent
 SRC_IMAGES  = BASE / "dataset" / "images"
 SRC_LABELS  = BASE / "dataset" / "labels"
-SPLIT_ROOT  = BASE / "dataset_split"
+SPLIT_ROOT  = BASE / "dataset"          # dataset_split ではなく dataset 直下
 DATA_YAML   = SPLIT_ROOT / "dataset.yaml"
 
 VAL_RATIO   = 0.2
@@ -34,10 +35,40 @@ RUN_NAME    = "trash_model_mount"   # 実行ごとに変えると比較しやす
 IMAGE_EXTS  = {".jpg", ".jpeg", ".png"}
 
 
+def is_already_split():
+    """dataset/images/train と val が両方あり、画像が入っているか"""
+    train_dir = SRC_IMAGES / "train"
+    val_dir   = SRC_IMAGES / "val"
+    if not (train_dir.is_dir() and val_dir.is_dir()):
+        return False
+    train_imgs = [p for p in train_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    val_imgs   = [p for p in val_dir.iterdir()   if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    return len(train_imgs) > 0 and len(val_imgs) > 0
+
+
+def write_dataset_yaml():
+    """dataset.yaml を絶対パスで生成する。"""
+    DATA_YAML.write_text(
+        f"path: {SPLIT_ROOT.as_posix()}\n"
+        f"train: images/train\n"
+        f"val: images/val\n"
+        f"nc: 2\n"
+        f"names:\n  0: can\n  1: pet_bottle\n",
+        encoding="utf-8",
+    )
+    print(f"[YAML] {DATA_YAML} を生成しました")
+
+
 def clip_labels():
-    """YOLO形式ラベルの座標を [0,1] にクリップする。壊れたラベル対策。"""
+    """YOLO形式ラベルの座標を [0,1] にクリップする。壊れたラベル対策。
+    分割済みなら labels/train と labels/val を、未分割なら labels/ 直下を走査する。"""
+    if is_already_split():
+        targets = list((SRC_LABELS / "train").glob("*.txt")) + list((SRC_LABELS / "val").glob("*.txt"))
+    else:
+        targets = list(SRC_LABELS.glob("*.txt"))
+
     fixed = 0
-    for txt in SRC_LABELS.glob("*.txt"):
+    for txt in targets:
         lines = txt.read_text(encoding="utf-8").strip().splitlines()
         new_lines, changed = [], False
         for line in lines:
@@ -65,37 +96,38 @@ def clip_labels():
 
 
 def split_dataset():
+    """扁平な dataset/images を train/val にランダム分割する。既存の train/val はクリアして作り直す。"""
     random.seed(SEED)
-    imgs = sorted([p for p in SRC_IMAGES.iterdir() if p.suffix.lower() in IMAGE_EXTS])
-    random.shuffle(imgs)
-    n_val = max(1, int(len(imgs) * VAL_RATIO))
-    val_set = set(imgs[:n_val])
-    train_set = set(imgs[n_val:])
+    flat_imgs = [p for p in SRC_IMAGES.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    if not flat_imgs:
+        raise FileNotFoundError(
+            f"分割対象の画像がありません: {SRC_IMAGES}（train/val 直下以外）"
+        )
+    random.shuffle(flat_imgs)
+    n_val = max(1, int(len(flat_imgs) * VAL_RATIO))
+    val_imgs   = flat_imgs[:n_val]
+    train_imgs = flat_imgs[n_val:]
 
+    # 既存の train/val をクリア
     for sub in ["images/train", "images/val", "labels/train", "labels/val"]:
-        (SPLIT_ROOT / sub).mkdir(parents=True, exist_ok=True)
+        d = SPLIT_ROOT / sub
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
 
     stats = {"train": 0, "val": 0, "background": 0}
-    for split_name, files in [("train", train_set), ("val", val_set)]:
+    for split_name, files in [("train", train_imgs), ("val", val_imgs)]:
         for img in files:
-            shutil.copy(img, SPLIT_ROOT / "images" / split_name / img.name)
+            shutil.copy2(img, SRC_IMAGES / split_name / img.name)
             lbl = SRC_LABELS / (img.stem + ".txt")
-            dst = SPLIT_ROOT / "labels" / split_name / (img.stem + ".txt")
+            dst = SRC_LABELS / split_name / (img.stem + ".txt")
             if lbl.exists():
-                shutil.copy(lbl, dst)
+                shutil.copy2(lbl, dst)
             else:
                 dst.touch()
                 stats["background"] += 1
             stats[split_name] += 1
 
-    DATA_YAML.write_text(
-        f"path: {SPLIT_ROOT.as_posix()}\n"
-        f"train: images/train\n"
-        f"val: images/val\n"
-        f"nc: 2\n"
-        f"names:\n  0: can\n  1: pet_bottle\n",
-        encoding="utf-8",
-    )
     print(f"[SPLIT] train={stats['train']}, val={stats['val']}, 背景扱い={stats['background']}")
     return stats
 
@@ -126,24 +158,37 @@ def train_and_export():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--skip-split", action="store_true")
+    ap.add_argument("--skip-split", action="store_true",
+                    help="未分割でも自動分割しない（既に分割済みの場合のみ有効）")
     ap.add_argument("--no-clip", action="store_true")
     args = ap.parse_args()
 
+    # 1) 分割の判定
+    if is_already_split():
+        print("[INFO] dataset は既に train/val に分割済みです。分割をスキップします。")
+    elif args.skip_split:
+        raise RuntimeError(
+            "未分割かつ --skip-split が指定されました。分割を実行するか、手動で分割してください。"
+        )
+    else:
+        print("[INFO] dataset が未分割のため、自動分割を実行します。")
+        split_dataset()
+
+    # 2) dataset.yaml が無ければ生成
+    if not DATA_YAML.exists():
+        write_dataset_yaml()
+
+    # 3) ラベルのクリップ（分割前・分割後の両対応）
     if not args.no_clip:
         clip_labels()
 
-    if not args.skip_split:
-        if SPLIT_ROOT.exists():
-            shutil.rmtree(SPLIT_ROOT)   # 前回の分割を完全に消す
-        split_dataset()
-    else:
-        print("[INFO] 既存の dataset_split を使用します")
-
-    # キャッシュを消しておく（新データ反映のため）
+    # 4) キャッシュ削除
+    for cache in SPLIT_ROOT.glob("labels/*/*.cache"):
+        cache.unlink()
     for cache in SPLIT_ROOT.glob("labels/*.cache"):
         cache.unlink()
 
+    # 5) 学習・エクスポート
     save_dir, onnx_path = train_and_export()
 
     (BASE / "train_meta.json").write_text(

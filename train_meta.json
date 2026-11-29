@@ -1,0 +1,6 @@
+{
+  "save_dir": "D:\\program\\2026_CapstoneProject\\Python\\runs\\train\\trash_model_mount",
+  "onnx_path": "D:\\program\\2026_CapstoneProject\\Python\\runs\\train\\trash_model_mount\\weights\\best.onnx",
+  "imgsz": 320,
+  "run_name": "trash_model_mount"
+}

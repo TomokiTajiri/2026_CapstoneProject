@@ -11,3 +11,6 @@ test_onnx/
 .json
 dataset_split_backup_20261128/
 runs_train_backup_20261128/
+holdout_test/
+deployment/
+backup/

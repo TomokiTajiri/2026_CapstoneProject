@@ -1,4 +1,4 @@
-path: D:/program/2026_CapstoneProject/Python/dataset_split
+path: D:/program/2026_CapstoneProject/Python/dataset
 train: images/train
 val: images/val
 

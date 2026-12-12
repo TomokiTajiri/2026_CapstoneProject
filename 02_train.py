@@ -1,17 +1,26 @@
 """
 02_train.py
-データ分割（未分割時のみ） → YOLOv8n 学習 → ONNX エクスポート
+データ分割（増分対応・台帳管理） → YOLOv8n 学習 → ONNX エクスポート
+
+動作:
+  - 初回（train/val が空）: dataset/images 直下の画像を train/val にランダム分割
+  - 2回目以降: 既存の train/val は変更せず、dataset/images 直下の
+    新規画像だけを train/val に追加割当
+  - 台帳 dataset/split_ledger.csv に filename / split / source / added_at を記録
+  - flat のラベル（dataset/labels/*.txt）は分割先へ常に同期（flat が正）
 
 使い方:
-  py 02_train.py               # 未分割なら自動分割 → 学習（既に分割済みならスキップ）
-  py 02_train.py --skip-split  # 未分割でも自動分割しない（既に分割済みの場合のみ有効）
+  py 02_train.py               # 台帳更新 + 新規画像の増分分割 + 学習
+  py 02_train.py --skip-split  # 分割処理をスキップ（既に分割済みの前提）
   py 02_train.py --no-clip     # ラベルのクリップ処理をスキップ
 """
 
 import argparse
+import csv
 import json
 import random
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 from ultralytics import YOLO
@@ -20,8 +29,9 @@ from ultralytics import YOLO
 BASE        = Path(__file__).resolve().parent
 SRC_IMAGES  = BASE / "dataset" / "images"
 SRC_LABELS  = BASE / "dataset" / "labels"
-SPLIT_ROOT  = BASE / "dataset"          # dataset_split ではなく dataset 直下
+SPLIT_ROOT  = BASE / "dataset"
 DATA_YAML   = SPLIT_ROOT / "dataset.yaml"
+SPLIT_CSV   = SPLIT_ROOT / "split_ledger.csv"
 
 VAL_RATIO   = 0.2
 SEED        = 42
@@ -34,20 +44,178 @@ RUN_NAME    = "trash_model_mount"   # 実行ごとに変えると比較しやす
 
 IMAGE_EXTS  = {".jpg", ".jpeg", ".png"}
 
-
-def is_already_split():
-    """dataset/images/train と val が両方あり、画像が入っているか"""
-    train_dir = SRC_IMAGES / "train"
-    val_dir   = SRC_IMAGES / "val"
-    if not (train_dir.is_dir() and val_dir.is_dir()):
-        return False
-    train_imgs = [p for p in train_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    val_imgs   = [p for p in val_dir.iterdir()   if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    return len(train_imgs) > 0 and len(val_imgs) > 0
+# 新規バッチがこの枚数未満の場合は train に全部入れる（val に1〜2枚だけ入れて評価が暴れるのを防ぐ）
+MIN_BATCH_FOR_VAL = 5
 
 
+# ============================================================
+# 台帳（split_ledger.csv）の読み書き
+# ============================================================
+def load_ledger():
+    """既存台帳を filename キーの辞書で読み込む。"""
+    if not SPLIT_CSV.exists():
+        return {}
+    with open(SPLIT_CSV, encoding="utf-8") as f:
+        return {row["filename"]: row for row in csv.DictReader(f)}
+
+
+def save_ledger(ledger):
+    """filename でソートして書き出す。"""
+    SPLIT_CSV.parent.mkdir(parents=True, exist_ok=True)
+    with open(SPLIT_CSV, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["filename", "split", "source", "added_at"])
+        w.writeheader()
+        for key in sorted(ledger.keys()):
+            w.writerow(ledger[key])
+
+
+# ============================================================
+# フォルダ操作
+# ============================================================
+def list_folder_images(folder):
+    """フォルダ内の画像ファイル名集合を返す。存在しなければ空集合。"""
+    if not folder.is_dir():
+        return set()
+    return {p.name for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS}
+
+
+def ensure_dirs():
+    """train/val の images/labels ディレクトリを保証する。"""
+    for sub in ["images/train", "images/val", "labels/train", "labels/val"]:
+        (SPLIT_ROOT / sub).mkdir(parents=True, exist_ok=True)
+
+
+def sync_label_and_copy(img, split_name):
+    """画像を指定 split へコピーし、flat のラベルを split へ同期する。
+    flat（dataset/labels/*.txt）が正であり、split 側は従属コピー。
+    flat が無く split も無い場合は空ラベル（背景）を作る。"""
+    dst_img = SRC_IMAGES / split_name / img.name
+    if not dst_img.exists():
+        shutil.copy2(img, dst_img)
+
+    flat_lbl  = SRC_LABELS / (img.stem + ".txt")
+    split_lbl = SRC_LABELS / split_name / (img.stem + ".txt")
+
+    if flat_lbl.exists():
+        shutil.copy2(flat_lbl, split_lbl)   # flat が正（上書き）
+    elif not split_lbl.exists():
+        split_lbl.touch()                    # 背景扱い
+
+
+# ============================================================
+# 分割ロジック
+# ============================================================
+def do_initial_split():
+    """初回: dataset/images 直下を train/val にランダム分割し、台帳を返す。"""
+    flat_imgs = [p for p in SRC_IMAGES.iterdir()
+                 if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    if not flat_imgs:
+        raise FileNotFoundError(f"分割対象の画像がありません: {SRC_IMAGES}")
+
+    random.seed(SEED)
+    random.shuffle(flat_imgs)
+    n_val = max(1, int(len(flat_imgs) * VAL_RATIO))
+    val_imgs   = flat_imgs[:n_val]
+    train_imgs = flat_imgs[n_val:]
+
+    now = datetime.now().isoformat(timespec="seconds")
+    ledger = {}
+    for img in train_imgs:
+        sync_label_and_copy(img, "train")
+        ledger[img.name] = {"filename": img.name, "split": "train",
+                            "source": "initial", "added_at": now}
+    for img in val_imgs:
+        sync_label_and_copy(img, "val")
+        ledger[img.name] = {"filename": img.name, "split": "val",
+                            "source": "initial", "added_at": now}
+    print(f"[SPLIT] 初回分割: train={len(train_imgs)}, val={len(val_imgs)}")
+    return ledger
+
+
+def do_incremental_split(ledger):
+    """2回目以降: 既存の train/val を維持しつつ、新規画像だけを追加する。"""
+    train_files = list_folder_images(SRC_IMAGES / "train")
+    val_files   = list_folder_images(SRC_IMAGES / "val")
+    known = train_files | val_files
+
+    now = datetime.now().isoformat(timespec="seconds")
+
+    # --- フォルダの実態を台帳に反映 ---
+    recovered = 0
+    for name in train_files:
+        if name not in ledger:
+            ledger[name] = {"filename": name, "split": "train",
+                            "source": "recovered", "added_at": now}
+            recovered += 1
+        else:
+            ledger[name]["split"] = "train"   # 手動移動があれば台帳を追従
+    for name in val_files:
+        if name not in ledger:
+            ledger[name] = {"filename": name, "split": "val",
+                            "source": "recovered", "added_at": now}
+            recovered += 1
+        else:
+            ledger[name]["split"] = "val"
+    if recovered:
+        print(f"[RECOVER] 既存分割を台帳に補完: {recovered} 件")
+
+    # --- 新規画像（直下にあり、train/val に居ないもの）---
+    new_imgs = sorted([p for p in SRC_IMAGES.iterdir()
+                       if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+                       and p.name not in known])
+
+    if not new_imgs:
+        print("[INFO] 新規画像はありません（既存の分割を維持）")
+        return ledger
+
+    print(f"[INFO] 新規画像 {len(new_imgs)} 枚を増分分割します")
+    random.seed(SEED)
+    random.shuffle(new_imgs)
+
+    if len(new_imgs) < MIN_BATCH_FOR_VAL:
+        n_val_new = 0
+    else:
+        n_val_new = max(1, int(len(new_imgs) * VAL_RATIO))
+
+    added_train = added_val = 0
+    for i, img in enumerate(new_imgs):
+        split_name = "val" if i < n_val_new else "train"
+        sync_label_and_copy(img, split_name)
+        ledger[img.name] = {"filename": img.name, "split": split_name,
+                            "source": "auto_new", "added_at": now}
+        if split_name == "train":
+            added_train += 1
+        else:
+            added_val += 1
+    print(f"[ADD] 増分割当: train += {added_train}, val += {added_val}")
+    return ledger
+
+
+def ensure_split():
+    """初回/増分を自動判別し、台帳を保存する。"""
+    ensure_dirs()
+    train_files = list_folder_images(SRC_IMAGES / "train")
+    val_files   = list_folder_images(SRC_IMAGES / "val")
+
+    if not train_files and not val_files:
+        ledger = do_initial_split()
+    else:
+        ledger = load_ledger()
+        ledger = do_incremental_split(ledger)
+
+    save_ledger(ledger)
+
+    final_train = len(list_folder_images(SRC_IMAGES / "train"))
+    final_val   = len(list_folder_images(SRC_IMAGES / "val"))
+    print(f"[LEDGER] {SPLIT_CSV}（全 {len(ledger)} 件）")
+    print(f"[STATUS] train={final_train}, val={final_val}, 合計={final_train + final_val}")
+
+
+# ============================================================
+# 付随処理
+# ============================================================
 def write_dataset_yaml():
-    """dataset.yaml を絶対パスで生成する。"""
     DATA_YAML.write_text(
         f"path: {SPLIT_ROOT.as_posix()}\n"
         f"train: images/train\n"
@@ -60,14 +228,10 @@ def write_dataset_yaml():
 
 
 def clip_labels():
-    """YOLO形式ラベルの座標を [0,1] にクリップする。壊れたラベル対策。
-    分割済みなら labels/train と labels/val を、未分割なら labels/ 直下を走査する。"""
-    if is_already_split():
-        targets = list((SRC_LABELS / "train").glob("*.txt")) + list((SRC_LABELS / "val").glob("*.txt"))
-    else:
-        targets = list(SRC_LABELS.glob("*.txt"))
-
+    """YOLO形式ラベルの座標を [0,1] にクリップする。split 側が対象。"""
     fixed = 0
+    targets = list((SRC_LABELS / "train").glob("*.txt")) + \
+              list((SRC_LABELS / "val").glob("*.txt"))
     for txt in targets:
         lines = txt.read_text(encoding="utf-8").strip().splitlines()
         new_lines, changed = [], False
@@ -93,43 +257,6 @@ def clip_labels():
     if fixed:
         print(f"[CLIP] {fixed} 件のラベルを修正しました")
     return fixed
-
-
-def split_dataset():
-    """扁平な dataset/images を train/val にランダム分割する。既存の train/val はクリアして作り直す。"""
-    random.seed(SEED)
-    flat_imgs = [p for p in SRC_IMAGES.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    if not flat_imgs:
-        raise FileNotFoundError(
-            f"分割対象の画像がありません: {SRC_IMAGES}（train/val 直下以外）"
-        )
-    random.shuffle(flat_imgs)
-    n_val = max(1, int(len(flat_imgs) * VAL_RATIO))
-    val_imgs   = flat_imgs[:n_val]
-    train_imgs = flat_imgs[n_val:]
-
-    # 既存の train/val をクリア
-    for sub in ["images/train", "images/val", "labels/train", "labels/val"]:
-        d = SPLIT_ROOT / sub
-        if d.exists():
-            shutil.rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
-
-    stats = {"train": 0, "val": 0, "background": 0}
-    for split_name, files in [("train", train_imgs), ("val", val_imgs)]:
-        for img in files:
-            shutil.copy2(img, SRC_IMAGES / split_name / img.name)
-            lbl = SRC_LABELS / (img.stem + ".txt")
-            dst = SRC_LABELS / split_name / (img.stem + ".txt")
-            if lbl.exists():
-                shutil.copy2(lbl, dst)
-            else:
-                dst.touch()
-                stats["background"] += 1
-            stats[split_name] += 1
-
-    print(f"[SPLIT] train={stats['train']}, val={stats['val']}, 背景扱い={stats['background']}")
-    return stats
 
 
 def train_and_export():
@@ -159,36 +286,32 @@ def train_and_export():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-split", action="store_true",
-                    help="未分割でも自動分割しない（既に分割済みの場合のみ有効）")
+                    help="分割処理をスキップ（既に分割済みの前提）")
     ap.add_argument("--no-clip", action="store_true")
     args = ap.parse_args()
 
-    # 1) 分割の判定
-    if is_already_split():
-        print("[INFO] dataset は既に train/val に分割済みです。分割をスキップします。")
-    elif args.skip_split:
-        raise RuntimeError(
-            "未分割かつ --skip-split が指定されました。分割を実行するか、手動で分割してください。"
-        )
+    if args.skip_split:
+        if not (list_folder_images(SRC_IMAGES / "train")
+                and list_folder_images(SRC_IMAGES / "val")):
+            raise RuntimeError(
+                "train/val が未分割です。--skip-split を外して実行してください。"
+            )
+        print("[INFO] --skip-split: 分割処理をスキップします")
     else:
-        print("[INFO] dataset が未分割のため、自動分割を実行します。")
-        split_dataset()
+        ensure_split()
 
-    # 2) dataset.yaml が無ければ生成
     if not DATA_YAML.exists():
         write_dataset_yaml()
 
-    # 3) ラベルのクリップ（分割前・分割後の両対応）
     if not args.no_clip:
         clip_labels()
 
-    # 4) キャッシュ削除
+    # キャッシュ削除
     for cache in SPLIT_ROOT.glob("labels/*/*.cache"):
         cache.unlink()
     for cache in SPLIT_ROOT.glob("labels/*.cache"):
         cache.unlink()
 
-    # 5) 学習・エクスポート
     save_dir, onnx_path = train_and_export()
 
     (BASE / "train_meta.json").write_text(

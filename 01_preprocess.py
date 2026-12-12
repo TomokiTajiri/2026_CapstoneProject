@@ -75,11 +75,16 @@ def guess_datetime(path):
 
 
 def needs_repair(p):
-    """RENAMED_RE 形式だが年が MIN_VALID_YEAR 未満 → 修復対象"""
+    """RENAMED_RE 形式だが年が MIN_VALID_YEAR 未満 → 修復対象。
+    ただし、mtimeからも有効な日付が取れない場合は修復不能として除外。"""
     m = RENAMED_RE.match(p.stem)
     if not m:
         return False
-    return int(m.group(1)[:4]) < MIN_VALID_YEAR
+    if int(m.group(1)[:4]) >= MIN_VALID_YEAR:
+        return False
+    # 新しい日付が取得できる場合のみ修復対象
+    ymd, _, src = guess_datetime(p)
+    return src in ("filename", "mtime")
 
 
 def make_random_suffix(used):
